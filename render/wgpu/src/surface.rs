@@ -3,6 +3,7 @@ mod chunk;
 mod commands;
 pub mod mask;
 mod region;
+mod schedule;
 pub mod target;
 
 use crate::backend::RenderTargetMode;
@@ -22,6 +23,7 @@ use region::SurfaceRegion;
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
+use std::mem;
 use std::sync::Arc;
 use target::{BlendBuffer, BlendRegion, CommandTarget, PassEnd, PoolOrArcTexture};
 use tracing::instrument;
@@ -37,6 +39,7 @@ struct PendingBlend {
     bind_group: wgpu::BindGroup,
     needs_stencil: bool,
     region: BlendRegion,
+    visible_part: BlendRegion,
 
     /// Keeps the textures from being reused by the texture pool until the blend is drawn.
     _textures: (PoolOrArcTexture, BlendBuffer),
@@ -209,20 +212,21 @@ impl Surface {
         );
 
         let mut mask_state = MaskState::empty();
+        let region = SurfaceRegion {
+            x: self.origin.0,
+            y: self.origin.1,
+            width: target.width(),
+            height: target.height(),
+        };
         let chunks = chunk_blends(
-            commands,
+            schedule::schedule(commands, region),
             descriptors,
             staging_belt,
             chunk_buffers,
             draw_encoder,
             meshes,
             self.quality,
-            SurfaceRegion {
-                x: self.origin.0,
-                y: self.origin.1,
-                width: target.width(),
-                height: target.height(),
-            },
+            region,
             match nearest_layer {
                 LayerRef::Current => LayerRef::Parent(&target),
                 layer => layer,
@@ -230,15 +234,17 @@ impl Surface {
             texture_pool,
         );
 
-        let mut pending_blend: Option<PendingBlend> = None;
+        // These don't overlap, so none of them needs the result of another as its backdrop.
+        let mut pending_blends: Vec<PendingBlend> = vec![];
         let mut chunks = chunks.into_iter().peekable();
         while let Some(chunk) = chunks.next() {
-            if let Chunk::Blend { .. } = chunk
-                && let Some(blend) = pending_blend.take()
+            if let Chunk::Blend { visible_part, .. } = &chunk
+                && pending_blends
+                    .iter()
+                    .any(|blend| blend.visible_part.overlaps(visible_part))
             {
-                // This blend needs the result of the one before it as its backdrop.
-                self.draw_pending_blend(
-                    &blend,
+                self.draw_pending_blends(
+                    &mem::take(&mut pending_blends),
                     &target,
                     descriptors,
                     draw_encoder,
@@ -260,9 +266,9 @@ impl Surface {
                         draw_encoder,
                         chunk_buffers,
                     );
-                    let pending_blend = pending_blend.take();
+                    let pending_blends = mem::take(&mut pending_blends);
                     let needs_stencil =
-                        needs_stencil || pending_blend.as_ref().is_some_and(|b| b.needs_stencil);
+                        needs_stencil || pending_blends.iter().any(|b| b.needs_stencil);
                     let pass_end = pass_end_before(chunks.peek());
                     let mut render_pass = draw_encoder.scoped_render_pass(
                         format!(
@@ -285,7 +291,7 @@ impl Surface {
                     );
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
-                    if let Some(blend) = &pending_blend {
+                    for blend in &pending_blends {
                         blend.draw(
                             &mut render_pass,
                             &target,
@@ -311,6 +317,7 @@ impl Surface {
                     blend_mode: ChunkBlendMode::Shader(shader),
                     needs_stencil,
                     region,
+                    ..
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
                     let backdrop =
@@ -346,6 +353,7 @@ impl Surface {
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil,
                     region,
+                    visible_part,
                 } => {
                     let parent = match blend_mode {
                         ComplexBlend::Alpha | ComplexBlend::Erase => {
@@ -401,20 +409,21 @@ impl Surface {
                                 ],
                             });
 
-                    pending_blend = Some(PendingBlend {
+                    pending_blends.push(PendingBlend {
                         blend_mode,
                         bind_group: blend_bind_group,
                         needs_stencil,
                         region,
+                        visible_part,
                         _textures: (texture, backdrop),
                     });
                 }
             }
         }
 
-        if let Some(blend) = pending_blend {
-            self.draw_pending_blend(
-                &blend,
+        if !pending_blends.is_empty() {
+            self.draw_pending_blends(
+                &pending_blends,
                 &target,
                 descriptors,
                 draw_encoder,
@@ -430,11 +439,11 @@ impl Surface {
         target
     }
 
-    /// Draws a blend in a render pass of its own, for when nothing else is drawn right after it.
+    /// Draws blends in a render pass of their own, for when nothing else is drawn right after them.
     #[expect(clippy::too_many_arguments)]
-    fn draw_pending_blend(
+    fn draw_pending_blends(
         &self,
-        blend: &PendingBlend,
+        blends: &[PendingBlend],
         target: &CommandTarget,
         descriptors: &Descriptors,
         draw_encoder: &mut wgpu::CommandEncoder,
@@ -442,11 +451,12 @@ impl Surface {
         mask_state: MaskState,
         pass_end: PassEnd,
     ) {
+        let needs_stencil = blends.iter().any(|blend| blend.needs_stencil);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!(
-                "Complex blend {:?} {}",
-                blend.blend_mode,
-                if blend.needs_stencil {
+                "Complex blends {:?} {}",
+                blends.iter().map(|b| b.blend_mode).collect::<Vec<_>>(),
+                if needs_stencil {
                     "(with stencil)"
                 } else {
                     "(Stencilless)"
@@ -454,7 +464,7 @@ impl Surface {
             )
             .as_deref(),
             color_attachments: &[target.color_attachments(pass_end)],
-            depth_stencil_attachment: if blend.needs_stencil {
+            depth_stencil_attachment: if needs_stencil {
                 target.stencil_attachment(descriptors, texture_pool, pass_end)
             } else {
                 None
@@ -462,14 +472,16 @@ impl Surface {
             ..Default::default()
         });
         render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
-        blend.draw(
-            &mut render_pass,
-            target,
-            descriptors,
-            &self.pipelines,
-            mask_state,
-            blend.needs_stencil,
-        );
+        for blend in blends {
+            blend.draw(
+                &mut render_pass,
+                target,
+                descriptors,
+                &self.pipelines,
+                mask_state,
+                needs_stencil,
+            );
+        }
     }
 
     pub fn quality(&self) -> StageQuality {

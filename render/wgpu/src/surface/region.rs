@@ -36,14 +36,14 @@ impl SurfaceRegion {
         }
     }
 
-    /// The part of this region that a layer needs to cover, if everything in it is within
-    /// `bounds`, or `None` if nothing in it would be visible.
-    pub fn for_layer(&self, bounds: &Rectangle<Twips>) -> Option<Self> {
+    /// The part of this region that may be affected by something that's drawn within
+    /// `bounds`, or `None` if it isn't visible at all.
+    pub fn visible_part(&self, bounds: &Rectangle<Twips>) -> Option<Self> {
         if !bounds.is_valid() {
             return Some(*self);
         }
-        let (x, width) = Self::layer_range(self.x, self.width, bounds.x_min, bounds.x_max)?;
-        let (y, height) = Self::layer_range(self.y, self.height, bounds.y_min, bounds.y_max)?;
+        let (x, width) = Self::visible_range(self.x, self.width, bounds.x_min, bounds.x_max)?;
+        let (y, height) = Self::visible_range(self.y, self.height, bounds.y_min, bounds.y_max)?;
         Some(Self {
             x,
             y,
@@ -52,30 +52,43 @@ impl SurfaceRegion {
         })
     }
 
-    /// One dimension of `for_layer`: the start and size of the layer.
-    fn layer_range(start: i32, size: u32, min: Twips, max: Twips) -> Option<(i32, u32)> {
+    /// One dimension of `visible_part`: its start and size.
+    fn visible_range(start: i32, size: u32, min: Twips, max: Twips) -> Option<(i32, u32)> {
         /// Anti-aliasing, bitmap smoothing, and pixel snapping
         /// can all draw slightly outside of the bounds.
         const PADDING: i32 = 2;
 
-        /// Animated content changes size all the time. Rounding the size of its layer up
-        /// lets it use the same textures as before.
-        const ROUND_TO: i32 = 32;
-
-        let size = size as i32;
-        let end = start + size;
+        let end = start + size as i32;
         let min = (min.to_pixels().floor() as i32)
             .saturating_sub(PADDING)
             .clamp(start, end);
         let max = (max.to_pixels().ceil() as i32)
             .saturating_add(PADDING)
             .clamp(start, end);
-        if min >= max {
-            return None;
+        (min < max).then_some((min, (max - min) as u32))
+    }
+
+    /// The area that a layer should cover, if everything visible in it is within `part`.
+    ///
+    /// Animated content changes size all the time. Rounding the size of its layer up
+    /// lets it use the same textures as before.
+    pub fn layer_for(&self, part: &Self) -> Self {
+        const ROUND_TO: u32 = 32;
+
+        let round = |start: i32, size: u32, part_start: i32, part_size: u32| {
+            let layer_size = part_size.next_multiple_of(ROUND_TO).min(size);
+            // Rounded up, it could reach past the end.
+            let last_start = start + (size - layer_size) as i32;
+            (part_start.min(last_start), layer_size)
+        };
+        let (x, width) = round(self.x, self.width, part.x, part.width);
+        let (y, height) = round(self.y, self.height, part.y, part.height);
+        Self {
+            x,
+            y,
+            width,
+            height,
         }
-        let layer_size = ((max - min + ROUND_TO - 1) / ROUND_TO * ROUND_TO).min(size);
-        // Rounded up, it could reach past the end.
-        Some((min.min(end - layer_size), layer_size as u32))
     }
 }
 
@@ -91,12 +104,13 @@ mod tests {
     };
 
     fn layer(x_min: f64, x_max: f64, y_min: f64, y_max: f64) -> Option<SurfaceRegion> {
-        SURFACE.for_layer(&Rectangle {
+        let part = SURFACE.visible_part(&Rectangle {
             x_min: Twips::from_pixels(x_min),
             x_max: Twips::from_pixels(x_max),
             y_min: Twips::from_pixels(y_min),
             y_max: Twips::from_pixels(y_max),
-        })
+        })?;
+        Some(SURFACE.layer_for(&part))
     }
 
     #[test]
@@ -123,6 +137,7 @@ mod tests {
 
     #[test]
     fn layer_without_bounds_covers_surface() {
-        assert_eq!(SURFACE.for_layer(&Rectangle::INVALID), Some(SURFACE));
+        assert_eq!(SURFACE.visible_part(&Rectangle::INVALID), Some(SURFACE));
+        assert_eq!(SURFACE.layer_for(&SURFACE), SURFACE);
     }
 }

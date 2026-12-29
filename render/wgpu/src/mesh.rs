@@ -19,6 +19,9 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+
+    /// The ranges of the x and y positions of all vertices, if there are any.
+    pub bounds: Option<(Range<f32>, Range<f32>)>,
 }
 
 impl ShapeHandleImpl for Mesh {}

@@ -17,6 +17,8 @@ pub enum Chunk {
         needs_stencil: bool,
         /// The part of the target that `texture` covers.
         region: BlendRegion,
+        /// The part of the target that the blend can change.
+        visible_part: BlendRegion,
     },
 }
 

@@ -192,6 +192,13 @@ pub struct BlendRegion {
 }
 
 impl BlendRegion {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+
     pub fn size(&self) -> wgpu::Extent3d {
         wgpu::Extent3d {
             width: self.width,

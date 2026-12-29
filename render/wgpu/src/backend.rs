@@ -312,6 +312,18 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             ));
         }
 
+        let bounds = lyon_mesh
+            .draws
+            .iter()
+            .flat_map(|draw| &draw.vertices)
+            .map(|vertex| (vertex.x..vertex.x, vertex.y..vertex.y))
+            .reduce(|(ax, ay), (bx, by)| {
+                (
+                    ax.start.min(bx.start)..ax.end.max(bx.end),
+                    ay.start.min(by.start)..ay.end.max(by.end),
+                )
+            });
+
         for draw in lyon_mesh.draws {
             let draw_id = draws.len();
             if let Some(draw) = PendingDraw::new(
@@ -353,6 +365,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            bounds,
         }
     }
 

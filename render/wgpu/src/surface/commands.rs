@@ -210,13 +210,15 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 }
 
 impl WgpuCommandHandler<'_, '_> {
-    /// Renders the commands to a layer that covers `region`, and blends it with the target.
-    fn blend_region(
+    /// Renders the commands to a layer, and blends it with the target.
+    /// Everything that's visible in it has to be within `visible_part`.
+    fn blend_part(
         &mut self,
         commands: CommandList,
         blend_mode: RenderBlendMode,
-        region: SurfaceRegion,
+        visible_part: SurfaceRegion,
     ) {
+        let region = self.region.layer_for(&visible_part);
         let surface = Surface::new(
             self.descriptors,
             self.quality,
@@ -323,6 +325,7 @@ impl WgpuCommandHandler<'_, '_> {
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
                     region: region.within(&self.region),
+                    visible_part: visible_part.within(&self.region),
                 });
                 self.needs_stencil = self.mask_state.count > 0;
             }
@@ -332,7 +335,7 @@ impl WgpuCommandHandler<'_, '_> {
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
-        self.blend_region(commands, blend_mode, self.region);
+        self.blend_part(commands, blend_mode, self.region);
     }
 
     fn blend_bounded(
@@ -342,8 +345,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         bounds: Rectangle<Twips>,
     ) {
         // If it's entirely outside of the target, there's nothing to draw.
-        if let Some(region) = self.region.for_layer(&bounds) {
-            self.blend_region(commands, blend_mode, region);
+        if let Some(visible_part) = self.region.visible_part(&bounds) {
+            self.blend_part(commands, blend_mode, visible_part);
         }
     }
 
