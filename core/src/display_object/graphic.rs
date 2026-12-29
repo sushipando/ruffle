@@ -56,9 +56,9 @@ impl<'gc> Graphic<'gc> {
             id: swf_shape.id,
             shape_bounds: swf_shape.shape_bounds,
             edge_bounds: swf_shape.edge_bounds,
+            scaled_handle: RefCell::new(TessellationCache::new(&swf_shape)),
             shape: swf_shape,
             movie,
-            scaled_handle: RefCell::new(TessellationCache::new()),
         };
 
         Graphic(Gc::new(
@@ -75,24 +75,25 @@ impl<'gc> Graphic<'gc> {
 
     /// Construct an empty `Graphic`.
     pub fn empty(context: &mut UpdateContext<'gc>) -> Self {
+        let shape = swf::Shape {
+            version: 32,
+            id: 0,
+            shape_bounds: Default::default(),
+            edge_bounds: Default::default(),
+            flags: swf::ShapeFlag::empty(),
+            styles: swf::ShapeStyles {
+                fill_styles: Vec::new(),
+                line_styles: Vec::new(),
+            },
+            shape: Vec::new(),
+        };
         let shared = GraphicShared {
             id: 0,
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
-            shape: swf::Shape {
-                version: 32,
-                id: 0,
-                shape_bounds: Default::default(),
-                edge_bounds: Default::default(),
-                flags: swf::ShapeFlag::empty(),
-                styles: swf::ShapeStyles {
-                    fill_styles: Vec::new(),
-                    line_styles: Vec::new(),
-                },
-                shape: Vec::new(),
-            },
+            scaled_handle: RefCell::new(TessellationCache::new(&shape)),
+            shape,
             movie: *context.root_swf,
-            scaled_handle: RefCell::new(TessellationCache::new()),
         };
 
         Graphic(Gc::new(
