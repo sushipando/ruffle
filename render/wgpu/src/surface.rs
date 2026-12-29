@@ -21,12 +21,67 @@ use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
 use std::sync::Arc;
-use target::CommandTarget;
+use target::{CommandTarget, PassEnd, PoolOrArcTexture};
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
 use crate::surface::mask::MaskState;
 use chunk::ChunkBlendMode;
+
+/// A complex blend whose layer and backdrop are ready, so that it only has to be drawn.
+/// That's done at the start of the next pass on the target, rather than in its own pass.
+struct PendingBlend {
+    blend_mode: ComplexBlend,
+    bind_group: wgpu::BindGroup,
+    needs_stencil: bool,
+
+    /// Keeps the layer from being reused by the texture pool until the blend is drawn.
+    _layer: PoolOrArcTexture,
+}
+
+impl PendingBlend {
+    /// `pass_has_stencil`: whether the pass has a stencil attachment,
+    /// which it may have even if this blend doesn't need one.
+    fn draw(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        descriptors: &Descriptors,
+        pipelines: &Pipelines,
+        mask_state: MaskState,
+        pass_has_stencil: bool,
+    ) {
+        let pipeline = &pipelines.complex_blends[self.blend_mode];
+        if pass_has_stencil {
+            mask_state.apply_stencil_reference(render_pass);
+            render_pass.set_pipeline(pipeline.pipeline_for(mask_state.mode));
+        } else {
+            render_pass.set_pipeline(pipeline.stencilless_pipeline());
+        }
+        render_pass.set_bind_group(2, &self.bind_group, &[]);
+        render_pass.set_vertex_buffer(
+            0,
+            descriptors
+                .quad
+                .vertex_buffer
+                .slice(descriptors.quad.vertices_pos.clone()),
+        );
+        render_pass.set_index_buffer(
+            descriptors.quad.index_buffer.slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
+        render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+    }
+}
+
+/// How a pass on a target should end, given what comes after it.
+fn pass_end_before(next: Option<&Chunk>) -> PassEnd {
+    match next {
+        Some(Chunk::Draw { .. }) => PassEnd::Continue,
+        // Reads the target as its backdrop.
+        Some(Chunk::Blend { .. }) => PassEnd::Resolve,
+        None => PassEnd::Finish,
+    }
+}
 
 #[derive(Debug)]
 pub struct Surface {
@@ -145,7 +200,24 @@ impl Surface {
             texture_pool,
         );
 
-        for chunk in chunks {
+        let mut pending_blend: Option<PendingBlend> = None;
+        let mut chunks = chunks.into_iter().peekable();
+        while let Some(chunk) = chunks.next() {
+            if let Chunk::Blend { .. } = chunk
+                && let Some(blend) = pending_blend.take()
+            {
+                // This blend needs the result of the one before it as its backdrop.
+                self.draw_pending_blend(
+                    &blend,
+                    &target,
+                    descriptors,
+                    draw_encoder,
+                    texture_pool,
+                    mask_state,
+                    PassEnd::Resolve,
+                );
+            }
+
             match chunk {
                 Chunk::Draw {
                     chunk,
@@ -158,6 +230,10 @@ impl Surface {
                         draw_encoder,
                         chunk_buffers,
                     );
+                    let pending_blend = pending_blend.take();
+                    let needs_stencil =
+                        needs_stencil || pending_blend.as_ref().is_some_and(|b| b.needs_stencil);
+                    let pass_end = pass_end_before(chunks.peek());
                     let mut render_pass = draw_encoder.scoped_render_pass(
                         format!(
                             "Chunked draw calls {}",
@@ -168,9 +244,9 @@ impl Surface {
                             }
                         ),
                         wgpu::RenderPassDescriptor {
-                            color_attachments: &[target.color_attachments()],
+                            color_attachments: &[target.color_attachments(pass_end)],
                             depth_stencil_attachment: if needs_stencil {
-                                target.stencil_attachment(descriptors, texture_pool)
+                                target.stencil_attachment(descriptors, texture_pool, pass_end)
                             } else {
                                 None
                             },
@@ -179,6 +255,15 @@ impl Surface {
                     );
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
+                    if let Some(blend) = &pending_blend {
+                        blend.draw(
+                            &mut render_pass,
+                            descriptors,
+                            &self.pipelines,
+                            mask_state,
+                            needs_stencil,
+                        );
+                    }
                     let mut renderer = CommandRenderer::new(
                         &self.pipelines,
                         chunk_buffers,
@@ -220,7 +305,7 @@ impl Surface {
                         ],
                         parent_blend_buffer.texture(),
                         draw_encoder,
-                        target.color_attachments(),
+                        target.color_attachments(pass_end_before(chunks.peek())),
                         target.sample_count(),
                         &FilterSource::for_entire_texture(texture.texture()),
                     )
@@ -285,62 +370,73 @@ impl Surface {
                                 ],
                             });
 
-                    let mut render_pass =
-                        draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: create_debug_label!(
-                                "Complex blend {:?} {}",
-                                blend_mode,
-                                if needs_stencil {
-                                    "(with stencil)"
-                                } else {
-                                    "(Stencilless)"
-                                }
-                            )
-                            .as_deref(),
-                            color_attachments: &[target.color_attachments()],
-                            depth_stencil_attachment: if needs_stencil {
-                                target.stencil_attachment(descriptors, texture_pool)
-                            } else {
-                                None
-                            },
-                            ..Default::default()
-                        });
-                    render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
-
-                    if needs_stencil {
-                        mask_state.apply_stencil_reference(&mut render_pass);
-                        render_pass.set_pipeline(
-                            self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),
-                        );
-                    } else {
-                        render_pass.set_pipeline(
-                            self.pipelines.complex_blends[blend_mode].stencilless_pipeline(),
-                        );
-                    }
-
-                    render_pass.set_bind_group(2, &blend_bind_group, &[]);
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        descriptors
-                            .quad
-                            .vertex_buffer
-                            .slice(descriptors.quad.vertices_pos.clone()),
-                    );
-                    render_pass.set_index_buffer(
-                        descriptors.quad.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-
-                    render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+                    pending_blend = Some(PendingBlend {
+                        blend_mode,
+                        bind_group: blend_bind_group,
+                        needs_stencil,
+                        _layer: texture,
+                    });
                 }
             }
         }
 
+        if let Some(blend) = pending_blend {
+            self.draw_pending_blend(
+                &blend,
+                &target,
+                descriptors,
+                draw_encoder,
+                texture_pool,
+                mask_state,
+                PassEnd::Finish,
+            );
+        }
+
         // If nothing happened, ensure it's cleared so we don't operate on garbage data
-        target.ensure_cleared(draw_encoder);
+        target.ensure_resolved(draw_encoder);
 
         target
+    }
+
+    /// Draws a blend in a render pass of its own, for when nothing else is drawn right after it.
+    #[expect(clippy::too_many_arguments)]
+    fn draw_pending_blend(
+        &self,
+        blend: &PendingBlend,
+        target: &CommandTarget,
+        descriptors: &Descriptors,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        texture_pool: &mut TexturePool,
+        mask_state: MaskState,
+        pass_end: PassEnd,
+    ) {
+        let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: create_debug_label!(
+                "Complex blend {:?} {}",
+                blend.blend_mode,
+                if blend.needs_stencil {
+                    "(with stencil)"
+                } else {
+                    "(Stencilless)"
+                }
+            )
+            .as_deref(),
+            color_attachments: &[target.color_attachments(pass_end)],
+            depth_stencil_attachment: if blend.needs_stencil {
+                target.stencil_attachment(descriptors, texture_pool, pass_end)
+            } else {
+                None
+            },
+            ..Default::default()
+        });
+        render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
+        blend.draw(
+            &mut render_pass,
+            descriptors,
+            &self.pipelines,
+            mask_state,
+            blend.needs_stencil,
+        );
     }
 
     pub fn quality(&self) -> StageQuality {

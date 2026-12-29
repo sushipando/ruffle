@@ -8,7 +8,7 @@ use crate::{
     buffer_pool::TexturePool,
     descriptors::Descriptors,
     pixel_bender::{ShaderMode, run_pixelbender_shader_impl},
-    surface::target::CommandTarget,
+    surface::target::{CommandTarget, PassEnd},
 };
 
 use super::FilterSource;
@@ -62,7 +62,7 @@ impl ShaderFilter {
             &filter.shader_args,
             target.color_texture(),
             draw_encoder,
-            target.color_attachments(),
+            target.color_attachments(PassEnd::Resolve),
             target.sample_count(),
             source,
         )

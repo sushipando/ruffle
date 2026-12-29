@@ -3,7 +3,7 @@ use crate::backend::RenderTargetMode;
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
 use crate::filters::{FilterSource, FilterVertex, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
-use crate::surface::target::CommandTarget;
+use crate::surface::target::{CommandTarget, PassEnd};
 use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
 use ruffle_render::filters::{
@@ -258,7 +258,7 @@ impl DisplacementMapFilter {
             });
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!("Displacement map filter").as_deref(),
-            color_attachments: &[target.color_attachments()],
+            color_attachments: &[target.color_attachments(PassEnd::Resolve)],
             ..Default::default()
         });
         render_pass.set_pipeline(pipeline);

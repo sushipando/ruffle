@@ -3,7 +3,7 @@ use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::globals::Globals;
 use crate::utils::run_copy_pipeline;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -189,6 +189,24 @@ impl StencilBuffer {
     }
 }
 
+/// What to do with a target at the end of a render pass.
+///
+/// A multisampled target has to be resolved before its contents can be read, which costs
+/// about as much as copying the whole target. So it's only done when something is going to
+/// read it, rather than after every pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PassEnd {
+    /// More passes will draw to the target before anything reads it.
+    Continue,
+
+    /// The contents will be read, and then more passes will draw to the target.
+    Resolve,
+
+    /// This is the last pass that draws to the target.
+    /// Only the resolved contents are kept, not the samples or the stencil.
+    Finish,
+}
+
 pub struct CommandTarget {
     frame_buffer: FrameBuffer,
     blend_buffer: OnceCell<BlendBuffer>,
@@ -200,6 +218,8 @@ pub struct CommandTarget {
     sample_count: u32,
     color_needs_clear: OnceCell<bool>,
     render_target_mode: RenderTargetMode,
+    /// Whether the multisampled frame buffer was drawn to since it was last resolved.
+    needs_resolve: Cell<bool>,
 }
 
 impl CommandTarget {
@@ -305,6 +325,7 @@ impl CommandTarget {
             sample_count,
             color_needs_clear: OnceCell::new(),
             render_target_mode,
+            needs_resolve: Cell::new(false),
         }
     }
 
@@ -325,13 +346,27 @@ impl CommandTarget {
         if self.render_target_mode.color().is_some() {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: create_debug_label!("Clearing command target").as_deref(),
-                color_attachments: &[self.color_attachments()],
+                color_attachments: &[self.color_attachments(PassEnd::Resolve)],
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Ensures that the target is cleared (if nothing was drawn to it), and that
+    /// everything drawn so far can be read from its color texture.
+    pub fn ensure_resolved(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.ensure_cleared(encoder);
+        if self.needs_resolve.get() {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: create_debug_label!("Resolving command target").as_deref(),
+                color_attachments: &[self.color_attachments(PassEnd::Resolve)],
                 ..Default::default()
             });
         }
     }
 
     pub fn take_color_texture(self) -> PoolOrArcTexture {
+        debug_assert!(!self.needs_resolve.get(), "Target must be resolved first");
         self.resolve_buffer
             .map(|b| b.take_texture())
             .unwrap_or_else(|| self.frame_buffer.take_texture())
@@ -341,20 +376,29 @@ impl CommandTarget {
         &self.globals
     }
 
-    pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    pub fn color_attachments(
+        &self,
+        pass_end: PassEnd,
+    ) -> Option<wgpu::RenderPassColorAttachment<'_>> {
         let mut load = wgpu::LoadOp::Load;
         if self.color_needs_clear.set(false).is_ok()
             && let Some(clear_color) = self.render_target_mode.color()
         {
             load = wgpu::LoadOp::Clear(clear_color);
         }
+        let (resolve_target, store) = match (&self.resolve_buffer, pass_end) {
+            // Without a resolve buffer, the frame buffer itself is what will be read.
+            (None, _) => (None, wgpu::StoreOp::Store),
+            (Some(_), PassEnd::Continue) => (None, wgpu::StoreOp::Store),
+            (Some(buffer), PassEnd::Resolve) => (Some(buffer.view()), wgpu::StoreOp::Store),
+            (Some(buffer), PassEnd::Finish) => (Some(buffer.view()), wgpu::StoreOp::Discard),
+        };
+        self.needs_resolve
+            .set(self.resolve_buffer.is_some() && resolve_target.is_none());
         Some(wgpu::RenderPassColorAttachment {
             view: self.frame_buffer.view(),
-            resolve_target: self.resolve_buffer.as_ref().map(|b| b.view()),
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
+            resolve_target,
+            ops: wgpu::Operations { load, store },
             depth_slice: None,
         })
     }
@@ -367,6 +411,7 @@ impl CommandTarget {
         &self,
         descriptors: &Descriptors,
         pool: &mut TexturePool,
+        pass_end: PassEnd,
     ) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
         let new_buffer = self.depth.get().is_none();
         let stencil = self
@@ -381,7 +426,11 @@ impl CommandTarget {
                 } else {
                     wgpu::LoadOp::Load
                 },
-                store: wgpu::StoreOp::Store,
+                store: if pass_end == PassEnd::Finish {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
             }),
         })
     }
@@ -403,7 +452,7 @@ impl CommandTarget {
                 pool,
             )
         });
-        self.ensure_cleared(encoder);
+        self.ensure_resolved(encoder);
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: self

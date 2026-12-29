@@ -5,7 +5,7 @@ use crate::filters::blur::BlurFilter;
 use crate::filters::{
     FilterSource, FilterVertexWithBlur, VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR,
 };
-use crate::surface::target::CommandTarget;
+use crate::surface::target::{CommandTarget, PassEnd};
 use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
 use std::sync::OnceLock;
@@ -242,7 +242,7 @@ impl GlowFilter {
             });
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!("Glow filter").as_deref(),
-            color_attachments: &[target.color_attachments()],
+            color_attachments: &[target.color_attachments(PassEnd::Resolve)],
             ..Default::default()
         });
         render_pass.set_pipeline(pipeline);
