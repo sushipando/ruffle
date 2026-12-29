@@ -3,6 +3,7 @@ use crate::descriptors::{Descriptors, Quad};
 use crate::{PosColorVertex, PosUvVertex, PosVertex, Transforms};
 use ruffle_render::transform::Transform;
 use std::ops::Range;
+use swf::Twips;
 use wgpu::util::StagingBelt;
 
 // [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
@@ -110,6 +111,8 @@ impl DrawOffsets {
 }
 
 pub struct ChunkBufferBuilder {
+    /// The position of the target's top left corner, in pixels.
+    origin: (i32, i32),
     transforms: BufferBuilder,
     vertices: BufferBuilder,
     quad_pos_vertices: Range<wgpu::BufferAddress>,
@@ -118,7 +121,7 @@ pub struct ChunkBufferBuilder {
 }
 
 impl ChunkBufferBuilder {
-    pub fn new(chunk_buffers: &ChunkBuffers, limits: &wgpu::Limits) -> Self {
+    pub fn new(chunk_buffers: &ChunkBuffers, limits: &wgpu::Limits, origin: (i32, i32)) -> Self {
         let mut transforms = BufferBuilder::new(limits, 0);
         transforms.set_buffer_limit(chunk_buffers.transforms.size());
         let mut vertices = BufferBuilder::new(limits, 0);
@@ -182,6 +185,7 @@ impl ChunkBufferBuilder {
             .expect("Buffer was just created, quad vertices should fit");
 
         Self {
+            origin,
             transforms,
             vertices,
             quad_pos_vertices,
@@ -191,14 +195,16 @@ impl ChunkBufferBuilder {
     }
 
     pub fn add_transform(&mut self, transform: &Transform) -> Result<u32, BufferFull> {
+        let tx = transform.matrix.tx - Twips::from_pixels_i32(self.origin.0);
+        let ty = transform.matrix.ty - Twips::from_pixels_i32(self.origin.1);
         let instance = Transforms {
             world_matrix: [
                 [transform.matrix.a, transform.matrix.b, 0.0, 0.0],
                 [transform.matrix.c, transform.matrix.d, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
                 [
-                    transform.matrix.tx.to_pixels() as f32,
-                    transform.matrix.ty.to_pixels() as f32,
+                    tx.to_pixels() as f32,
+                    ty.to_pixels() as f32,
                     transform.tz as f32,
                     1.0,
                 ],

@@ -2,6 +2,7 @@ pub mod buffers;
 mod chunk;
 mod commands;
 pub mod mask;
+mod region;
 pub mod target;
 
 use crate::backend::RenderTargetMode;
@@ -17,11 +18,12 @@ use crate::utils::run_copy_pipeline;
 use crate::utils::supported_sample_count;
 use crate::{Descriptors, Pipelines};
 use chunk::{Chunk, CommandRenderer};
+use region::SurfaceRegion;
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
 use std::sync::Arc;
-use target::{CommandTarget, PassEnd, PoolOrArcTexture};
+use target::{BlendBuffer, BlendRegion, CommandTarget, PassEnd, PoolOrArcTexture};
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
@@ -34,9 +36,10 @@ struct PendingBlend {
     blend_mode: ComplexBlend,
     bind_group: wgpu::BindGroup,
     needs_stencil: bool,
+    region: BlendRegion,
 
-    /// Keeps the layer from being reused by the texture pool until the blend is drawn.
-    _layer: PoolOrArcTexture,
+    /// Keeps the textures from being reused by the texture pool until the blend is drawn.
+    _textures: (PoolOrArcTexture, BlendBuffer),
 }
 
 impl PendingBlend {
@@ -45,11 +48,21 @@ impl PendingBlend {
     fn draw(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
+        target: &CommandTarget,
         descriptors: &Descriptors,
         pipelines: &Pipelines,
         mask_state: MaskState,
         pass_has_stencil: bool,
     ) {
+        // The blend shaders cover the whole viewport.
+        let BlendRegion {
+            x,
+            y,
+            width,
+            height,
+        } = self.region;
+        render_pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+
         let pipeline = &pipelines.complex_blends[self.blend_mode];
         if pass_has_stencil {
             mask_state.apply_stencil_reference(render_pass);
@@ -70,6 +83,9 @@ impl PendingBlend {
             wgpu::IndexFormat::Uint32,
         );
         render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+
+        let (width, height) = (target.width() as f32, target.height() as f32);
+        render_pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
     }
 }
 
@@ -85,6 +101,8 @@ fn pass_end_before(next: Option<&Chunk>) -> PassEnd {
 
 #[derive(Debug)]
 pub struct Surface {
+    /// The position of the top left corner, in pixels of the space that commands are drawn in.
+    origin: (i32, i32),
     size: wgpu::Extent3d,
     quality: StageQuality,
     sample_count: u32,
@@ -113,12 +131,20 @@ impl Surface {
         );
         let pipelines = descriptors.pipelines(sample_count, frame_buffer_format);
         Self {
+            origin: (0, 0),
             size,
             quality,
             sample_count,
             pipelines,
             format: frame_buffer_format,
         }
+    }
+
+    /// Makes the surface cover the area that starts at `origin`,
+    /// in pixels of the space that commands are drawn in, rather than at (0, 0).
+    pub fn with_origin(mut self, origin: (i32, i32)) -> Self {
+        self.origin = origin;
+        self
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -191,8 +217,12 @@ impl Surface {
             draw_encoder,
             meshes,
             self.quality,
-            target.width(),
-            target.height(),
+            SurfaceRegion {
+                x: self.origin.0,
+                y: self.origin.1,
+                width: target.width(),
+                height: target.height(),
+            },
             match nearest_layer {
                 LayerRef::Current => LayerRef::Parent(&target),
                 layer => layer,
@@ -258,6 +288,7 @@ impl Surface {
                     if let Some(blend) = &pending_blend {
                         blend.draw(
                             &mut render_pass,
+                            &target,
                             descriptors,
                             &self.pipelines,
                             mask_state,
@@ -279,10 +310,11 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Shader(shader),
                     needs_stencil,
+                    region,
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
-                    let parent_blend_buffer =
-                        target.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let backdrop =
+                        target.copy_backdrop(descriptors, texture_pool, draw_encoder, region);
                     run_pixelbender_shader_impl(
                         descriptors,
                         shader,
@@ -292,9 +324,7 @@ impl Surface {
                                 index: 0,
                                 channels: 0xFF,
                                 name: "background".to_string(),
-                                texture: Some(ImageInputTexture::TextureRef(
-                                    parent_blend_buffer.texture(),
-                                )),
+                                texture: Some(ImageInputTexture::TextureRef(backdrop.texture())),
                             },
                             PixelBenderShaderArgument::ImageInput {
                                 index: 1,
@@ -303,7 +333,7 @@ impl Surface {
                                 texture: Some(ImageInputTexture::TextureRef(texture.texture())),
                             },
                         ],
-                        parent_blend_buffer.texture(),
+                        backdrop.texture(),
                         draw_encoder,
                         target.color_attachments(pass_end_before(chunks.peek())),
                         target.sample_count(),
@@ -315,6 +345,7 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil,
+                    region,
                 } => {
                     let parent = match blend_mode {
                         ComplexBlend::Alpha | ComplexBlend::Erase => {
@@ -330,8 +361,8 @@ impl Surface {
                         _ => &target,
                     };
 
-                    let parent_blend_buffer =
-                        parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let backdrop =
+                        parent.copy_backdrop(descriptors, texture_pool, draw_encoder, region);
 
                     let blend_bind_group =
                         descriptors
@@ -352,7 +383,7 @@ impl Surface {
                                     wgpu::BindGroupEntry {
                                         binding: 0,
                                         resource: wgpu::BindingResource::TextureView(
-                                            parent_blend_buffer.view(),
+                                            backdrop.view(),
                                         ),
                                     },
                                     wgpu::BindGroupEntry {
@@ -374,7 +405,8 @@ impl Surface {
                         blend_mode,
                         bind_group: blend_bind_group,
                         needs_stencil,
-                        _layer: texture,
+                        region,
+                        _textures: (texture, backdrop),
                     });
                 }
             }
@@ -432,6 +464,7 @@ impl Surface {
         render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
         blend.draw(
             &mut render_pass,
+            target,
             descriptors,
             &self.pipelines,
             mask_state,

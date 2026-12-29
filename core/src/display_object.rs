@@ -1218,13 +1218,42 @@ pub fn render_base<'gc>(
             } else {
                 RenderBlendMode::Builtin(blend_mode.try_into().unwrap())
             };
-            context.commands.blend(sub_commands, render_blend_mode);
+            let transform = context.transform_stack.transform();
+            let view_matrix = context.stage.view_matrix();
+            if transform.tz == 0.0 && can_bound_blend_layer(this) {
+                let bounds =
+                    this.render_bounds_with_transform(&transform.matrix, true, &view_matrix);
+                context
+                    .commands
+                    .blend_bounded(sub_commands, render_blend_mode, bounds);
+            } else {
+                context.commands.blend(sub_commands, render_blend_mode);
+            }
         }
     }
 
     if options.apply_transform {
         context.transform_stack.pop();
     }
+}
+
+/// Whether everything that `this` draws is within its render bounds, and only affects
+/// what's within them, so that its blend layer only has to be that large.
+fn can_bound_blend_layer<'gc>(this: DisplayObject<'gc>) -> bool {
+    // The contents of a `scrollRect` are drawn offset from their bounds,
+    // and those of 3D objects are drawn in perspective.
+    if this.scroll_rect().is_some() || this.base().z() != 0.0 {
+        return false;
+    }
+    // These read or change pixels outside of their own bounds.
+    if matches!(
+        this.blend_mode(),
+        ExtendedBlendMode::Alpha | ExtendedBlendMode::Erase | ExtendedBlendMode::Shader
+    ) {
+        return false;
+    }
+    this.as_container()
+        .is_none_or(|ctr| ctr.iter_render_list().all(can_bound_blend_layer))
 }
 
 /// This applies the **standard** method of `mask` and `scrollRect`.

@@ -7,6 +7,7 @@ use crate::surface::Surface;
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
 use crate::surface::mask::{MaskMode, MaskState};
+use crate::surface::region::SurfaceRegion;
 use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
@@ -17,7 +18,7 @@ use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::mem;
-use swf::{BlendMode, Color, ColorTransform, Twips};
+use swf::{BlendMode, Color, ColorTransform, Rectangle, Twips};
 use wgpu::Backend;
 use wgpu_profiler::Scope;
 
@@ -39,8 +40,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
-    width: u32,
-    height: u32,
+    region: SurfaceRegion,
     nearest_layer: LayerRef,
     texture_pool: &'encoder mut TexturePool,
 ) -> Vec<Chunk> {
@@ -51,8 +51,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         draw_encoder,
         meshes,
         quality,
-        width,
-        height,
+        region,
         nearest_layer,
         texture_pool,
     )
@@ -62,8 +61,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
 struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     descriptors: &'encoder Descriptors,
     quality: StageQuality,
-    width: u32,
-    height: u32,
+    region: SurfaceRegion,
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
@@ -88,12 +86,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
-        width: u32,
-        height: u32,
+        region: SurfaceRegion,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
     ) -> Self {
-        let chunk_buffer_builder = ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits);
+        let chunk_buffer_builder =
+            ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits, region.origin());
 
         // DirectX does support drawing lines, but it's very inconsistent.
         // With MSAA, lines have 1.4px thickness, which makes them too thick.
@@ -103,8 +101,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         Self {
             descriptors,
             quality,
-            width,
-            height,
+            region,
             nearest_layer,
             meshes,
             staging_belt,
@@ -131,7 +128,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let needs_stencil = mem::take(&mut self.needs_stencil);
         let chunk_buffer_builder = mem::replace(
             &mut self.chunk_buffer_builder,
-            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+            ChunkBufferBuilder::new(
+                self.chunk_buffers,
+                &self.descriptors.limits,
+                self.region.origin(),
+            ),
         );
 
         if !current.is_empty() {
@@ -184,7 +185,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     needs_stencil: self.needs_stencil,
                     chunk_buffer_builder: mem::replace(
                         &mut self.chunk_buffer_builder,
-                        ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+                        ChunkBufferBuilder::new(
+                            self.chunk_buffers,
+                            &self.descriptors.limits,
+                            self.region.origin(),
+                        ),
                     ),
                 });
                 // The transform may already have been written to the old builder, but it's not valid
@@ -204,15 +209,22 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 }
 
-impl CommandHandler for WgpuCommandHandler<'_, '_> {
-    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
+impl WgpuCommandHandler<'_, '_> {
+    /// Renders the commands to a layer that covers `region`, and blends it with the target.
+    fn blend_region(
+        &mut self,
+        commands: CommandList,
+        blend_mode: RenderBlendMode,
+        region: SurfaceRegion,
+    ) {
         let surface = Surface::new(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            region.width,
+            region.height,
             wgpu::TextureFormat::Rgba8Unorm,
-        );
+        )
+        .with_origin(region.origin());
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
@@ -248,7 +260,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         match blend_type {
             BlendType::Trivial(blend_mode) => {
                 let transform = Transform {
-                    matrix: Matrix::scale(target.width() as f32, target.height() as f32),
+                    matrix: region.matrix(),
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
@@ -293,7 +305,11 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                         needs_stencil: self.needs_stencil,
                         chunk_buffer_builder: mem::replace(
                             &mut self.chunk_buffer_builder,
-                            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+                            ChunkBufferBuilder::new(
+                                self.chunk_buffers,
+                                &self.descriptors.limits,
+                                self.region.origin(),
+                            ),
                         ),
                     });
                 }
@@ -306,9 +322,28 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     texture: target.take_color_texture(),
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
+                    region: region.within(&self.region),
                 });
                 self.needs_stencil = self.mask_state.count > 0;
             }
+        }
+    }
+}
+
+impl CommandHandler for WgpuCommandHandler<'_, '_> {
+    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
+        self.blend_region(commands, blend_mode, self.region);
+    }
+
+    fn blend_bounded(
+        &mut self,
+        commands: CommandList,
+        blend_mode: RenderBlendMode,
+        bounds: Rectangle<Twips>,
+    ) {
+        // If it's entirely outside of the target, there's nothing to draw.
+        if let Some(region) = self.region.for_layer(&bounds) {
+            self.blend_region(commands, blend_mode, region);
         }
     }
 
@@ -554,10 +589,11 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         let surface = Surface::new(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            self.region.width,
+            self.region.height,
             wgpu::TextureFormat::Rgba8Unorm,
-        );
+        )
+        .with_origin(self.region.origin());
 
         let maskee = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
@@ -571,7 +607,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.texture_pool,
         );
         maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+        let matrix = self.region.matrix();
         let maskee = maskee.take_color_texture();
 
         let mask = surface.draw_commands(
