@@ -8,15 +8,39 @@ use std::sync::{Arc, Mutex, Weak};
 type PoolInner<T> = Mutex<Vec<T>>;
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
 
+/// How many frames a texture is kept for after it was last used.
+///
+/// Creating textures is slow, and most frames need about the same ones as the few before them.
+/// But the sizes that are needed change over time, so they can't all be kept.
+const FRAMES_TO_KEEP: u64 = 15;
+
+type PooledTextures = BufferPool<(wgpu::Texture, wgpu::TextureView), LastUsed>;
+pub type PooledTexture = PoolEntry<(wgpu::Texture, wgpu::TextureView), LastUsed>;
+
 #[derive(Debug, Default)]
 pub struct TexturePool {
-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
-    globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+    pools: FnvHashMap<TextureKey, PooledTextures>,
+    globals_cache: FnvHashMap<GlobalsKey, (Arc<Globals>, LastUsed)>,
+
+    /// The number of the current frame.
+    frame: u64,
 }
 
 impl TexturePool {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Frees everything that hasn't been used recently.
+    pub fn end_frame(&mut self) {
+        self.frame += 1;
+        let oldest = LastUsed(self.frame.saturating_sub(FRAMES_TO_KEEP));
+        self.pools.retain(|_, pool| {
+            pool.retain(|last_used| *last_used >= oldest);
+            !pool.is_empty()
+        });
+        self.globals_cache
+            .retain(|_, (_, last_used)| *last_used >= oldest);
     }
 
     pub fn get_texture(
@@ -26,7 +50,7 @@ impl TexturePool {
         usage: wgpu::TextureUsages,
         format: wgpu::TextureFormat,
         sample_count: u32,
-    ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
+    ) -> PooledTexture {
         let key = TextureKey {
             size,
             usage,
@@ -57,7 +81,10 @@ impl TexturePool {
                 (texture, view)
             }))
         });
-        pool.take(descriptors, AlwaysCompatible)
+        let now = LastUsed(self.frame);
+        let mut texture = pool.take(descriptors, now);
+        texture.description = now;
+        texture
     }
 
     pub fn get_globals(
@@ -66,20 +93,24 @@ impl TexturePool {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Arc<Globals> {
-        self.globals_cache
+        let now = LastUsed(self.frame);
+        let (globals, last_used) = self
+            .globals_cache
             .entry(GlobalsKey {
                 viewport_width,
                 viewport_height,
             })
             .or_insert_with(|| {
-                Arc::new(Globals::new(
+                let globals = Globals::new(
                     &descriptors.device,
                     &descriptors.bind_layouts.globals,
                     viewport_width,
                     viewport_height,
-                ))
-            })
-            .clone()
+                );
+                (Arc::new(globals), now)
+            });
+        *last_used = now;
+        globals.clone()
     }
 }
 
@@ -109,14 +140,17 @@ pub trait BufferDescription: Clone + Debug {
     fn cost_to_use(&self, other: &Self) -> Option<Self::Cost>;
 }
 
-#[derive(Clone, Debug)]
-pub struct AlwaysCompatible;
+/// The frame that something was last used in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LastUsed(u64);
 
-impl BufferDescription for AlwaysCompatible {
-    type Cost = ();
+impl BufferDescription for LastUsed {
+    type Cost = u64;
 
-    fn cost_to_use(&self, _other: &Self) -> Option<()> {
-        Some(())
+    /// Anything can be reused, but if there's a choice, it's what was used most recently.
+    /// So if there's more than needed, the rest gets old and is freed.
+    fn cost_to_use(&self, other: &Self) -> Option<u64> {
+        Some(self.0.saturating_sub(other.0))
     }
 }
 
@@ -137,6 +171,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             available: Arc::new(Mutex::new(vec![])),
             constructor,
         }
+    }
+
+    /// Frees what's available and doesn't match the condition.
+    fn retain(&self, mut condition: impl FnMut(&Description) -> bool) {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .retain(|(_, description)| condition(description));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .is_empty()
     }
 
     pub fn take(
