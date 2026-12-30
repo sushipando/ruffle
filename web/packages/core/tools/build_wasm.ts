@@ -1,6 +1,7 @@
 import { execFileSync } from "child_process";
 import { copyFileSync, mkdirSync, rmSync } from "fs";
 import * as process from "process";
+import { homedir } from "node:os";
 
 function runWasmOpt({ path, flags }: { path: string; flags?: string[] }) {
     let args = ["-o", path, "-O", "-g", path];
@@ -76,6 +77,12 @@ function cargoBuild({
     }
     if (process.env["CARGO_FLAGS"]) {
         args = args.concat(process.env["CARGO_FLAGS"].split(" "));
+    }
+    // Rust embeds absolute paths in panic locations, including Cargo and rustup
+    // sources under the builder's home. Never ship that path in release WASM.
+    const home = homedir();
+    if (process.env["NODE_ENV"] !== "development" && home && home !== "/") {
+        totalRustFlags += ` --remap-path-prefix=${home}=/build`;
     }
     const env: NodeJS.ProcessEnv = {
         ...process.env,

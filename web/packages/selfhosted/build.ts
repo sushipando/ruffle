@@ -60,7 +60,7 @@ await esbuild.build({
     // Make our code and dependencies use built-ins that the page can't break.
     inject: [path.join(coreDir, "dist", "pristine-globals.js")],
     minify: isProduction,
-    sourcemap: true,
+    sourcemap: !isProduction,
     target: "es2021",
     plugins: [wasmAssetsPlugin()],
 });
