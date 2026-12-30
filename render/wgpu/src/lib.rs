@@ -28,6 +28,7 @@ pub mod utils;
 
 mod bitmaps;
 mod context3d;
+mod frame;
 mod globals;
 mod pipelines;
 mod pixel_bender;

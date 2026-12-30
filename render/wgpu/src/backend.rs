@@ -458,13 +458,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
         self.target.resize(&self.descriptors.device, width, height);
 
-        self.surface = Surface::new(
-            &self.descriptors,
-            self.surface.quality(),
-            width,
-            height,
-            self.target.format(),
-        );
+        self.set_quality(self.surface.quality());
 
         self.viewport_scale_factor = dimensions.scale_factor;
         self.texture_pool = TexturePool::new();
@@ -519,11 +513,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn set_quality(&mut self, quality: StageQuality) {
+        let (width, height) = crate::frame::frame_size(
+            quality,
+            self.target.width(),
+            self.target.height(),
+            self.descriptors.limits.max_texture_dimension_2d,
+        );
+        if (width, height) != (self.surface.size().width, self.surface.size().height) {
+            self.texture_pool = TexturePool::new();
+        }
         self.surface = Surface::new(
             &self.descriptors,
             quality,
-            self.surface.size().width,
-            self.surface.size().height,
+            width,
+            height,
             self.target.format(),
         );
     }
@@ -561,7 +564,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn submit_frame(
         &mut self,
         clear: Color,
-        commands: CommandList,
+        mut commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
         let Some(frame_output) = self.target.get_next_texture() else {
@@ -657,6 +660,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.active_frame.maybe_flush(&self.descriptors);
         }
 
+        let size = self.surface.size();
+        let (w, h) = (self.target.width(), self.target.height());
+        if (size.width, size.height) != (w, h) && w > 0 && h > 0 {
+            let scale = ruffle_render::matrix::Matrix::scale(
+                size.width as f32 / w as f32,
+                size.height as f32 / h as f32,
+            );
+            crate::frame::scale_commands(&mut commands, scale);
+        }
         self.surface.draw_commands_and_copy_to(
             frame_output.view(),
             RenderTargetMode::FreshWithColor(wgpu::Color {

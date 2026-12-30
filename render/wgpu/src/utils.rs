@@ -215,7 +215,12 @@ pub fn run_copy_pipeline(
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(
-                        descriptors.bitmap_samplers.get_sampler(false, false),
+                        // With a 2x source each sample averages exactly four
+                        // resolved, premultiplied texels at their shared center.
+                        descriptors.bitmap_samplers.get_sampler(
+                            false,
+                            input.texture().size() != frame_view.texture().size(),
+                        ),
                     ),
                 },
             ],
